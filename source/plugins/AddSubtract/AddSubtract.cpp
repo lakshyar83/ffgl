@@ -1,165 +1,211 @@
+// Beat Punch: zoom, flash and RGB split locked to Resolume's BPM and/or audio
 #include "AddSubtract.h"
+#include <algorithm>
+#include <cmath>
 using namespace ffglex;
 
 enum ParamType : FFUInt32
 {
-	PT_RED,
-	PT_GREEN,
-	PT_BLUE
+	PT_FFT, PT_SYNC, PT_BAND, PT_DIVISION, PT_PATTERN, PT_SENS,
+	PT_ATTACK, PT_DECAY, PT_OFFSET, PT_ZOOM, PT_FLASH, PT_SPLIT, PT_COUNT
 };
+static const unsigned int FFT_SIZE = 2048;
 
 static CFFGLPluginInfo PluginInfo(
-	PluginFactory< AddSubtract >,// Create method
-	"RE01",                      // Plugin unique ID of maximum length 4.
-	"AddSub Example",            // Plugin name
-	2,                           // API major version number
-	1,                           // API minor version number
-	1,                           // Plugin major version number
-	0,                           // Plugin minor version number
-	FF_EFFECT,                   // Plugin type
-	"Add and Subtract colours",  // Plugin description
-	"Resolume FFGL Example"      // About
-);
+	PluginFactory< AddSubtract >,
+	"BP01", "Beat Punch",
+	2, 1, 1, 0,
+	FF_EFFECT,
+	"Beat-synced zoom, flash and RGB split",
+	"Custom FFGL plugin" );
 
-static const char _vertexShaderCode[] = R"(#version 410 core
-uniform vec2 MaxUV;
-
+static const char vertexCode[] = R"(#version 410 core
 layout( location = 0 ) in vec4 vPosition;
 layout( location = 1 ) in vec2 vUV;
-
 out vec2 uv;
-
-void main()
-{
-	gl_Position = vPosition;
-	uv = vUV * MaxUV;
-}
+void main() { gl_Position = vPosition; uv = vUV; }
 )";
 
-static const char _fragmentShaderCode[] = R"(#version 410 core
+static const char fragmentCode[] = R"(#version 410 core
 uniform sampler2D InputTexture;
-uniform vec3 Brightness;
-
+uniform vec2 MaxUV;
+uniform float Zoom, Flash, Split;
 in vec2 uv;
-
 out vec4 fragColor;
-
+vec4 grab( vec2 p ) { return texture( InputTexture, clamp( p, 0.0, 1.0 ) * MaxUV ); }
 void main()
 {
-	vec4 color = texture( InputTexture, uv );
-	//The InputTexture contains premultiplied colors, so we need to unpremultiply first to apply our effect on straight colors.
-	if( color.a > 0.0 )
-		color.rgb /= color.a;
-
-	color.rgb += Brightness * 2. - 1.;
-
-	//The plugin has to output premultiplied colors, this is how we're premultiplying our straight color while also
-	//ensuring we aren't going out of the LDR the video engine is working in.
-	color.rgb = clamp( color.rgb * color.a, vec3( 0.0 ), vec3( color.a ) );
-	fragColor = color;
+	vec2 p = ( uv - 0.5 ) / ( 1.0 + Zoom ) + 0.5;
+	vec4 r = grab( p + vec2( Split, 0.0 ) );
+	vec4 g = grab( p );
+	vec4 b = grab( p - vec2( Split, 0.0 ) );
+	float a = max( g.a, max( r.a, b.a ) );
+	vec3 color = vec3( r.r, g.g, b.b );
+	fragColor = vec4( mix( color, vec3( a ), Flash ), a );
 }
 )";
 
-AddSubtract::AddSubtract() :
-	r( 0.5f ), g( 0.5f ), b( 0.5f )
+AddSubtract::AddSubtract()
 {
 	SetMinInputs( 1 );
 	SetMaxInputs( 1 );
+	SetBufferParamInfo( PT_FFT, "FFT", FFT_SIZE, FF_USAGE_FFT );
 
-	SetParamInfof( PT_RED, "Brightness", FF_TYPE_RED );
-	SetParamInfof( PT_GREEN, "Brightness_Green", FF_TYPE_GREEN );
-	SetParamInfof( PT_BLUE, "Brightness_Blue", FF_TYPE_BLUE );
+	auto option = [ this ]( unsigned int id, const char* name, std::initializer_list< const char* > items, int def ) {
+		values[ id ] = (float)def;
+		SetOptionParamInfo( id, name, (unsigned int)items.size(), (float)def );
+		int i = 0;
+		for( const char* item : items )
+		{
+			SetParamElementInfo( id, i, item, (float)i );
+			++i;
+		}
+	};
+	option( PT_SYNC, "Sync", { "BPM", "Audio", "Both" }, 0 );
+	option( PT_BAND, "Band", { "Low", "Mid", "High", "Full" }, 0 );
+	option( PT_DIVISION, "Division", { "4 Bars", "2 Bars", "1 Bar", "1/2", "1/4", "1/8", "1/16", "1/8 Triplet" }, 4 );
+	option( PT_PATTERN, "Pattern", { "Every", "Off-beat", "Kick 1+3", "Snare 2+4", "Build-up", "Random" }, 0 );
 
-	FFGLLog::LogToHost( "Created AddSubtract effect" );
+	auto slider = [ this ]( unsigned int id, const char* name, float def ) {
+		values[ id ] = def;
+		SetParamInfo( id, name, FF_TYPE_STANDARD, def );
+	};
+	slider( PT_SENS, "Sensitivity", 0.5f );
+	slider( PT_ATTACK, "Attack", 0.0f );
+	slider( PT_DECAY, "Decay", 0.3f );
+	slider( PT_OFFSET, "Offset", 0.5f );
+	slider( PT_ZOOM, "Zoom", 0.5f );
+	slider( PT_FLASH, "Flash", 0.2f );
+	slider( PT_SPLIT, "RGB Split", 0.4f );
 }
-AddSubtract::~AddSubtract()
+
+// Loudness of the chosen band, 0..1, scaled against its recent peak.
+// Bin ranges are approximate.
+float AddSubtract::ReadBand( float dt )
 {
+	static const int ranges[ 4 ][ 2 ] = { { 2, 20 }, { 20, 370 }, { 370, 1400 }, { 2, 1400 } };
+	int band = (int)values[ PT_BAND ];
+	ParamInfo* info = FindParamInfo( PT_FFT );
+	float sum = 0.0f;
+	for( int i = ranges[ band ][ 0 ]; i < ranges[ band ][ 1 ]; ++i )
+		sum += info->elements[ i ].value;
+	float level = sum / ( ranges[ band ][ 1 ] - ranges[ band ][ 0 ] );
+
+	peak = ( std::max )( level, peak * std::exp( -dt / 4.0f ) );
+	if( level < 0.0005f )
+		return 0.0f;
+	float threshold = 0.9f - 0.8f * values[ PT_SENS ];
+	return ( std::max )( 0.0f, ( level / peak - threshold ) / ( 1.0f - threshold ) );
+}
+
+void AddSubtract::UpdateEnvelopes( float& env, float& flash )
+{
+	auto now = std::chrono::steady_clock::now();
+	float dt = std::chrono::duration< float >( now - last ).count();
+	last = now;
+	sinceFlash += dt;
+
+	if( barPhase < lastBarPhase - 0.5f )
+		++bars;
+	lastBarPhase = barPhase;
+
+	float tempo = bpm > 1.0f ? bpm : 120.0f;
+	double offsetBeats = ( values[ PT_OFFSET ] - 0.5f ) * 0.2 * tempo / 60.0; // +/- 100 ms
+	double beats = ( bars + (double)barPhase ) * 4.0 + offsetBeats + 64.0;
+
+	static const double lengths[] = { 16, 8, 4, 2, 1, 0.5, 0.25, 1.0 / 3.0 };
+	double length = lengths[ (int)values[ PT_DIVISION ] ];
+	int pattern = (int)values[ PT_PATTERN ];
+	double position = beats;
+
+	if( pattern == 1 ) { position += length * 0.5; }
+	if( pattern == 2 ) { length = 2.0; }
+	if( pattern == 3 ) { length = 2.0; position += 1.0; }
+	if( pattern == 4 )
+	{
+		static const double build[] = { 1.0, 0.5, 0.5, 0.25 };
+		length = build[ (int)( beats / 4.0 ) % 4 ];
+	}
+
+	float sinceHit = (float)( std::fmod( position, length ) * 60.0 / tempo );
+	if( pattern == 5 )
+	{
+		unsigned int step = (unsigned int)( position / length );
+		if( ( ( step * 2654435761u ) >> 16 ) & 1 )
+			sinceHit = 1e9f;
+	}
+
+	float attack = values[ PT_ATTACK ] * 0.1f;
+	float decay = 0.05f + values[ PT_DECAY ] * 0.6f;
+	float beatEnv = sinceHit < attack ? sinceHit / attack : std::exp( -3.0f * ( sinceHit - attack ) / decay );
+
+	float target = ReadBand( dt );
+	float time = target > audioEnv ? attack : decay / 3.0f;
+	audioEnv += ( target - audioEnv ) * ( time > 0.0f ? 1.0f - std::exp( -dt / time ) : 1.0f );
+
+	int sync = (int)values[ PT_SYNC ];
+	env = sync == 0 ? beatEnv : sync == 1 ? audioEnv : beatEnv * audioEnv;
+
+	// Safety: never start more than 3 flashes per second
+	bool hit = sync == 1 ? ( target > 0.5f && lastTarget <= 0.5f ) : sinceHit < lastSinceHit;
+	lastSinceHit = sinceHit;
+	lastTarget = target;
+	if( hit )
+	{
+		flashAllowed = sinceFlash >= 0.34f;
+		if( flashAllowed )
+			sinceFlash = 0.0f;
+	}
+	flash = flashAllowed ? env : 0.0f;
 }
 
 FFResult AddSubtract::InitGL( const FFGLViewportStruct* vp )
 {
-	if( !shader.Compile( _vertexShaderCode, _fragmentShaderCode ) )
+	if( !shader.Compile( vertexCode, fragmentCode ) || !quad.Initialise() )
 	{
 		DeInitGL();
 		return FF_FAIL;
 	}
-	if( !quad.Initialise() )
-	{
-		DeInitGL();
-		return FF_FAIL;
-	}
-
-	//Use base-class init as success result so that it retains the viewport.
 	return CFFGLPlugin::InitGL( vp );
 }
+
 FFResult AddSubtract::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 {
-	if( pGL->numInputTextures < 1 )
+	if( pGL->numInputTextures < 1 || pGL->inputTextures[ 0 ] == NULL )
 		return FF_FAIL;
 
-	if( pGL->inputTextures[ 0 ] == NULL )
-		return FF_FAIL;
+	float env = 0.0f, flash = 0.0f;
+	UpdateEnvelopes( env, flash );
 
-	//FFGL requires us to leave the context in a default state on return, so use this scoped binding to help us do that.
 	ScopedShaderBinding shaderBinding( shader.GetGLID() );
-	//The shader's sampler is always bound to sampler index 0 so that's where we need to bind the texture.
-	//Again, we're using the scoped bindings to help us keep the context in a default state.
-	ScopedSamplerActivation activateSampler( 0 );
-	Scoped2DTextureBinding textureBinding( pGL->inputTextures[ 0 ]->Handle );
-
+	ScopedSamplerActivation sampler( 0 );
+	Scoped2DTextureBinding texture( pGL->inputTextures[ 0 ]->Handle );
 	shader.Set( "InputTexture", 0 );
-
-	//The input texture's dimension might change each frame and so might the content area.
-	//We're adopting the texture's maxUV using a uniform because that way we dont have to update our vertex buffer each frame.
 	FFGLTexCoords maxCoords = GetMaxGLTexCoords( *pGL->inputTextures[ 0 ] );
 	shader.Set( "MaxUV", maxCoords.s, maxCoords.t );
-
-	glUniform3f( shader.FindUniform( "Brightness" ), r, g, b );
-
+	shader.Set( "Zoom", env * values[ PT_ZOOM ] * 0.25f );
+	shader.Set( "Flash", flash * values[ PT_FLASH ] );
+	shader.Set( "Split", env * values[ PT_SPLIT ] * 0.03f );
 	quad.Draw();
-
 	return FF_SUCCESS;
 }
+
 FFResult AddSubtract::DeInitGL()
 {
 	shader.FreeGLResources();
 	quad.Release();
-
 	return FF_SUCCESS;
 }
 
-FFResult AddSubtract::SetFloatParameter( unsigned int dwIndex, float value )
+FFResult AddSubtract::SetFloatParameter( unsigned int index, float value )
 {
-	switch( dwIndex )
-	{
-	case PT_RED:
-		r = value;
-		break;
-	case PT_GREEN:
-		g = value;
-		break;
-	case PT_BLUE:
-		b = value;
-		break;
-
-	default:
+	if( index >= PT_COUNT )
 		return FF_FAIL;
-	}
-
+	values[ index ] = value;
 	return FF_SUCCESS;
 }
 
 float AddSubtract::GetFloatParameter( unsigned int index )
 {
-	switch( index )
-	{
-	case PT_RED:
-		return r;
-	case PT_GREEN:
-		return g;
-	case PT_BLUE:
-		return b;
-	}
-
-	return 0.0f;
+	return index < PT_COUNT ? values[ index ] : 0.0f;
 }
